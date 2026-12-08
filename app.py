@@ -49,23 +49,70 @@ def extract_video_id(url: str):
     return None
 
 
-def fetch_transcript(video_id: str) -> str:
-    """Download the transcript text for a video (works with old and new library versions)."""
+def _fetch_with_transcript_api(video_id: str) -> str:
+    """Method 1: youtube-transcript-api (works with old and new versions)."""
     preferred = ["en", "en-US", "en-GB", "hi", "ur"]
     try:
-        # Newer versions of youtube-transcript-api (1.x)
-        api = YouTubeTranscriptApi()
+        api = YouTubeTranscriptApi()  # version 1.x
+    except TypeError:
+        api = None
+
+    if api is not None and hasattr(api, "fetch"):
         try:
             fetched = api.fetch(video_id, languages=preferred)
         except Exception:
-            # No preferred language: take the first transcript available
+            # None of the preferred languages: take whatever is available
             first = next(iter(api.list(video_id)))
             fetched = first.fetch()
         return " ".join(snippet.text for snippet in fetched)
-    except AttributeError:
-        # Older versions (0.6.x)
-        data = YouTubeTranscriptApi.get_transcript(video_id, languages=preferred)
-        return " ".join(item["text"] for item in data)
+
+    # Old version 0.6.x
+    data = YouTubeTranscriptApi.get_transcript(video_id, languages=preferred)
+    return " ".join(item["text"] for item in data)
+
+
+def _fetch_with_ytdlp(video_id: str) -> str:
+    """Method 2 (fallback): yt-dlp reads the captions straight from YouTube."""
+    import json
+    import urllib.request
+
+    import yt_dlp
+
+    options = {"skip_download": True, "quiet": True, "no_warnings": True}
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+
+    for source in (info.get("subtitles") or {}, info.get("automatic_captions") or {}):
+        if not source:
+            continue
+        # prefer English, otherwise the first language listed
+        langs = [l for l in source if l == "en" or l.startswith("en")] or list(source)
+        for lang in langs:
+            for fmt in source[lang]:
+                if fmt.get("ext") == "json3":
+                    with urllib.request.urlopen(fmt["url"], timeout=30) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    parts = []
+                    for event in data.get("events", []):
+                        for seg in event.get("segs", []) or []:
+                            parts.append(seg.get("utf8", ""))
+                    text = " ".join("".join(parts).split())
+                    if text:
+                        return text
+    raise RuntimeError("No captions found for this video.")
+
+
+def fetch_transcript(video_id: str) -> str:
+    """Try method 1, then method 2. Raise a clear error if both fail."""
+    errors = []
+    for name, method in (("transcript-api", _fetch_with_transcript_api), ("yt-dlp", _fetch_with_ytdlp)):
+        try:
+            text = method(video_id)
+            if text and text.strip():
+                return text
+        except Exception as e:
+            errors.append(f"{name}: {type(e).__name__}: {str(e)[:300]}")
+    raise RuntimeError("\n\n".join(errors))
 
 
 def split_into_chunks(text: str, size: int = CHUNK_CHARS):
@@ -220,10 +267,10 @@ if go_link or go_text:
                 transcript = fetch_transcript(video_id)
             except Exception as e:
                 st.error(
-                    "Could not get the transcript. The video may have no captions, "
-                    "or YouTube blocked the request. Try the 'Paste transcript' tab instead.\n\n"
-                    f"Details: {e}"
+                    "Could not get the transcript. See the details below. "
+                    "You can always use the 'Paste transcript' tab instead."
                 )
+                st.code(str(e))
                 st.stop()
     else:
         transcript = pasted.strip()
