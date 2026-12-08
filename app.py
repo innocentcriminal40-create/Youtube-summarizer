@@ -12,10 +12,25 @@ from youtube_transcript_api import YouTubeTranscriptApi
 st.set_page_config(page_title="YouTube Summarizer", page_icon="🎬", layout="wide")
 
 CHUNK_CHARS = 8000  # size of each transcript piece sent to the model
-MODELS = {
-    "llama-3.1-8b-instant (fastest, free)": "llama-3.1-8b-instant",
-    "llama-3.3-70b-versatile (smarter, free)": "llama-3.3-70b-versatile",
-}
+# Used only if the live model list can't be loaded
+FALLBACK_MODELS = ["llama-3.1-8b-instant", "openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+# Models we recommend first (if your account has them)
+PREFERRED_MODELS = ["llama-3.3-70b-versatile", "openai/gpt-oss-20b", "llama-3.1-8b-instant", "openai/gpt-oss-120b"]
+# Not chat models, so we hide them
+SKIP_WORDS = ("whisper", "tts", "guard", "embed", "orpheus", "playai", "safeguard", "compound", "vision")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_models(key: str):
+    """Ask Groq which chat models this API key can use right now."""
+    try:
+        ids = [m.id for m in Groq(api_key=key).models.list().data]
+        ids = [i for i in ids if not any(w in i.lower() for w in SKIP_WORDS)]
+        first = [m for m in PREFERRED_MODELS if m in ids]
+        return first + sorted(i for i in ids if i not in first) or FALLBACK_MODELS
+    except Exception:
+        return FALLBACK_MODELS
+
 
 # ----------------------------------------------------------------------------
 # Session state (keeps data between button clicks)
@@ -138,7 +153,7 @@ def ask_groq(client: Groq, model: str, system: str, messages: list, temperature=
                 model=model,
                 messages=[{"role": "system", "content": system}] + messages,
                 temperature=temperature,
-                max_tokens=1500,
+                max_tokens=2500,
             )
             return response.choices[0].message.content
         except RateLimitError:
@@ -227,8 +242,8 @@ with st.sidebar:
         value=os.getenv("GROQ_API_KEY", ""),
         help="Get a free key at https://console.groq.com/keys",
     )
-    model_label = st.selectbox("Model", list(MODELS.keys()))
-    model = MODELS[model_label]
+    available = load_models(api_key) if api_key else FALLBACK_MODELS
+    model = st.selectbox("Model (loaded from your Groq account)", available)
     st.caption("Free keys have rate limits. Long videos may take a minute.")
     if st.button("🗑️ Start over"):
         for k in ("transcript", "chunks", "summary", "messages"):
